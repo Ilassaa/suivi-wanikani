@@ -1,0 +1,111 @@
+# Suivi WaniKani : enregistre tes totaux chaque heure dans history.json.
+# À placer dans ton dépôt GitHub, à l'emplacement exact : .github/workflows/suivi.yml
+# Prérequis : un secret de dépôt nommé WANIKANI_TOKEN (jeton WaniKani en lecture seule).
+name: Suivi WaniKani
+
+on:
+  schedule:
+    # Vers la fin de chaque heure, pour que le dernier relevé tombe juste avant minuit
+    # dans presque tous les fuseaux horaires. GitHub peut avoir quelques minutes de retard.
+    - cron: "47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: suivi-wanikani
+
+jobs:
+  releve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Relever les totaux
+        shell: python
+        env:
+          WANIKANI_TOKEN: ${{ secrets.WANIKANI_TOKEN }}
+        run: |
+          import json, os, sys, time, urllib.error, urllib.parse, urllib.request
+          from datetime import datetime, timezone
+
+          API = "https://api.wanikani.com/v2/"
+          FICHIER = "history.json"
+          jeton = os.environ.get("WANIKANI_TOKEN", "").strip()
+          if not jeton:
+              sys.exit("Secret WANIKANI_TOKEN absent : Settings > Secrets and variables > Actions.")
+
+          def lire(url):
+              if not url.startswith(API):
+                  sys.exit("Adresse inattendue : " + url)
+              for essai in range(6):
+                  req = urllib.request.Request(url, headers={
+                      "Authorization": "Bearer " + jeton,
+                      "Wanikani-Revision": "20170710",
+                      "User-Agent": "suivi-wanikani",
+                  })
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code == 401:
+                          sys.exit("WaniKani refuse le jeton : vérifie le secret WANIKANI_TOKEN.")
+                      if e.code != 429 and e.code < 500:
+                          raise
+                      time.sleep(61 if e.code == 429 else 10)
+                  except urllib.error.URLError:
+                      time.sleep(10)
+              sys.exit("WaniKani ne répond pas, prochain essai dans une heure.")
+
+          histo = {"version": 1, "snapshots": []}
+          if os.path.exists(FICHIER):
+              with open(FICHIER, encoding="utf-8") as f:
+                  histo = json.load(f)
+          releves = histo["snapshots"]
+
+          debut = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          # Rien de neuf depuis le dernier relevé : une seule requête, et on s'arrête.
+          if releves:
+              q = urllib.parse.urlencode({"updated_after": releves[-1]["t"]})
+              if lire(API + "review_statistics?" + q)["total_count"] == 0:
+                  print("Aucune révision depuis le dernier relevé.")
+                  sys.exit(0)
+
+          totaux = {"radical": [0] * 4, "kanji": [0] * 4, "vocabulary": [0] * 4}
+          url = API + "review_statistics"
+          while url:
+              page = lire(url)
+              for ligne in page["data"]:
+                  d = ligne["data"]
+                  genre = "vocabulary" if d["subject_type"] == "kana_vocabulary" else d["subject_type"]
+                  t = totaux[genre]
+                  t[0] += d["meaning_correct"]
+                  t[1] += d["meaning_incorrect"]
+                  if genre != "radical":
+                      t[2] += d["reading_correct"]
+                      t[3] += d["reading_incorrect"]
+              url = page["pages"]["next_url"]
+
+          if releves and releves[-1]["r"] == totaux:
+              print("Totaux inchangés.")
+              sys.exit(0)
+
+          niveau = lire(API + "user")["data"]["level"]
+          releves.append({"t": debut, "h": 1, "l": niveau, "r": totaux})
+          with open(FICHIER, "w", encoding="utf-8") as f:
+              f.write('{"version": 1, "snapshots": [\n')
+              f.write(",\n".join(json.dumps(r, separators=(",", ":")) for r in releves))
+              f.write("\n]}\n")
+          print(f"Relevé numéro {len(releves)} enregistré.")
+
+      - name: Enregistrer
+        run: |
+          git add history.json 2>/dev/null || exit 0
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Relevé WaniKani"
+          git push
